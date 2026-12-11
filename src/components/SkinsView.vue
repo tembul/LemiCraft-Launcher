@@ -1,6 +1,8 @@
 <script setup>
+import SkinFace from './SkinFace.vue';
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { accountStore } from '../store/account.js';
+import { tourState } from '../store/tour.js';
 import {
   skinsState,
   loadSkins,
@@ -95,7 +97,25 @@ function resetPreview() {
   uploadPreviewUrl.value = '';
 }
 
+// the step of the skin in the guide: its button opens this dialog, and the guide waits until it is closed
+watch(
+  () => tourState.uploadRequests,
+  () => {
+    if (!accountStore.loggedIn) return;
+    tourState.paused = true;
+    tourState.uploadOpened = true;
+    openUploadModal();
+  },
+);
+watch(uploadModalOpen, (open) => {
+  if (!open && tourState.paused) tourState.paused = false;
+});
+
 function openUploadModal() {
+  if (tourState.open) {
+    tourState.paused = true;
+    tourState.uploadOpened = true;
+  }
   resetPreview();
   uploadFile.value = null;
   uploadName.value = '';
@@ -246,14 +266,14 @@ async function onConfirmElybyLogin() {
     <div class="head">
       <div>
         <h1>Скины</h1>
-        <p class="sub">{{ accountStore.loggedIn ? `Ваши скины · ${accountStore.provider}` : 'Войдите в аккаунт, чтобы управлять скинами' }}</p>
+        <p class="sub">{{ accountStore.loggedIn ? `Ваши скины · ${accountStore.provider}` : accountStore.checking ? 'Проверяю аккаунт...' : 'Войдите в аккаунт, чтобы управлять скинами' }}</p>
       </div>
       <div v-if="accountStore.loggedIn && !needsElybyLogin" class="head-actions">
         <button class="refresh" :disabled="refreshing || skinsState.loading" @click="onRefresh">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 4a8 8 0 1 0 7.75 6h-2.08A6 6 0 1 1 12 6V2l5 4-5 4V6Z"/></svg>
-          {{ refreshing ? 'Обновляю...' : 'Обновить' }}
+          <svg :class="{ spinning: refreshing || skinsState.loading }" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 4a8 8 0 1 0 7.75 6h-2.08A6 6 0 1 1 12 6V2l5 4-5 4V6Z"/></svg>
+          Обновить
         </button>
-        <button class="upload-btn" @click="openUploadModal">
+        <button v-if="skinsState.items.length > 0 || feedState !== 'content'" class="upload-btn" data-tour="upload-skin" @click="openUploadModal">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 3l5 5h-3v6h-4V8H7l5-5Zm-7 14h14v2H5v-2Z"/></svg>
           Загрузить скин
         </button>
@@ -263,11 +283,12 @@ async function onConfirmElybyLogin() {
     <div class="skins-scroll-wrap">
 
     <div class="skins-scroll edge-fade" :class="{ 'edge-top': topFaded, 'edge-bottom': bottomFaded }" ref="scrollEl" @scroll="onScroll">
-    <div v-if="!accountStore.loggedIn" class="empty-state">
-      <p>Войдите в аккаунт, чтобы увидеть свои скины</p>
+    <Transition name="swap" mode="out-in" @after-enter="onScroll">
+    <div v-if="!accountStore.loggedIn" key="guest" class="empty-state">
+      <p>{{ accountStore.checking ? 'Проверяю аккаунт...' : 'Войдите в аккаунт, чтобы увидеть свои скины' }}</p>
     </div>
 
-    <div v-else-if="needsElybyLogin" class="elyby-gate">
+    <div v-else-if="needsElybyLogin" key="gate" class="elyby-gate">
       <p class="gate-title">У ely.by нет собственного API для скинов</p>
       <p class="gate-text">Управление скинами возможно только через сессию сайта ely.by — войдите один раз во встроенном окне, оно закроется само, как только вы войдёте</p>
       <div class="gate-actions">
@@ -281,7 +302,7 @@ async function onConfirmElybyLogin() {
       <p v-if="skinsState.error" class="error-text">{{ skinsState.error }}</p>
     </div>
 
-    <template v-else>
+    <div v-else key="library">
       <div class="grid-wrap">
         <Transition name="crossfade">
           <div v-if="feedState === 'loading'" key="loading" class="grid">
@@ -294,8 +315,11 @@ async function onConfirmElybyLogin() {
 
           <p v-else-if="feedState === 'error'" key="error" class="error-text standalone">{{ skinsState.error }}</p>
 
-          <div v-else-if="skinsState.items.length === 0" key="empty" class="empty-state">
-            <p>Скинов пока нет — загрузите первый</p>
+          <div v-else-if="skinsState.items.length === 0" key="empty" class="empty-state empty-library">
+            <SkinFace v-if="accountStore.skinUrl" class="empty-face" :url="accountStore.skinUrl" :size="64" :radius="14" />
+            <h3>Здесь появятся ваши скины</h3>
+            <p>Загрузите файл .png со скином или перетащите его в окно</p>
+            <button class="upload-btn empty-upload" data-tour="upload-skin" @click="openUploadModal">Загрузить скин</button>
           </div>
 
           <TransitionGroup v-else key="content" name="card" tag="div" class="grid">
@@ -333,7 +357,8 @@ async function onConfirmElybyLogin() {
       </div>
 
       <button v-if="isElyBy && skinsState.elybySessionReady" class="forget-link" @click="forgetElybySession">Отвязать сессию ely.by</button>
-    </template>
+    </div>
+    </Transition>
     </div>
 
     </div>
@@ -427,7 +452,7 @@ async function onConfirmElybyLogin() {
 }
 
 .refresh {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   background: none;
@@ -436,9 +461,10 @@ async function onConfirmElybyLogin() {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  padding: 6px 8px;
+  padding: 0 10px;
   border-radius: 8px;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, transform var(--d-fast) var(--ease-out);
+  min-height: 28px;
 }
 .refresh:hover:not(:disabled) {
   background: var(--surface-2);
@@ -449,20 +475,38 @@ async function onConfirmElybyLogin() {
   cursor: default;
 }
 
+.empty-upload {
+  margin: 16px auto 0;
+}
+.empty-library {
+  padding: 36px 20px 32px;
+  border-color: rgba(255, 255, 255, 0.14);
+  background: radial-gradient(ellipse at 50% 0%, var(--accent-soft), transparent 70%);
+}
+.empty-library h3 {
+  margin: 12px 0 4px;
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text);
+}
+.empty-face {
+  margin: 0 auto;
+}
 .upload-btn {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  border-radius: 10px;
+  padding: 0 16px;
+  border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.15s ease;
+  transition: background 0.15s ease, transform var(--d-fast) var(--ease-out);
   flex-shrink: 0;
+  min-height: 36px;
 }
 .upload-btn:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -558,6 +602,16 @@ async function onConfirmElybyLogin() {
   position: relative;
 }
 
+/* Switches between "not signed in" / "connect ely.by" / the skin list; the three never share a screen */
+.swap-enter-active,
+.swap-leave-active {
+  transition: opacity 0.18s ease;
+}
+.swap-enter-from,
+.swap-leave-to {
+  opacity: 0;
+}
+
 .crossfade-enter-active,
 .crossfade-leave-active {
   transition: opacity 0.25s ease;
@@ -642,6 +696,14 @@ async function onConfirmElybyLogin() {
   width: 100%;
   height: 100%;
   object-fit: contain;
+  animation: thumb-in 0.45s ease both;
+}
+@keyframes thumb-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thumb-rendered { animation: none; }
 }
 .thumb-skeleton {
   display: block;
@@ -667,7 +729,7 @@ async function onConfirmElybyLogin() {
 }
 
 .skin-model {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-faint);
 }
 
@@ -819,7 +881,7 @@ async function onConfirmElybyLogin() {
 }
 
 .field-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -909,6 +971,8 @@ async function onConfirmElybyLogin() {
   .thumb-skeleton {
     animation: none;
   }
+  .swap-enter-active,
+  .swap-leave-active,
   .crossfade-enter-active,
   .crossfade-leave-active,
   .card-enter-active,

@@ -15,25 +15,26 @@ const MAX_ATTEMPTS: u32 = 3;
 // Resolved once per process, not on every 120s poll
 static RESOLVED_TARGET: OnceLock<Mutex<Option<(String, u16)>>> = OnceLock::new();
 
-async fn resolve_srv() -> (String, u16) {
-    let lookup = async {
-        let resolver = hickory_resolver::Resolver::builder_tokio()
-            .map_err(|err| err.to_string())?
-            .build()
-            .map_err(|err| err.to_string())?;
-        let response = resolver
-            .srv_lookup(format!("_minecraft._tcp.{}.", crate::config::SERVER_SRV_DOMAIN))
-            .await
-            .map_err(|err| err.to_string())?;
-        for record in response.answers() {
-            if let hickory_resolver::proto::rr::RData::SRV(srv) = &record.data {
-                return Ok((srv.target.to_string().trim_end_matches('.').to_string(), srv.port));
-            }
+/// The host and port the game itself would connect to for a domain, from its SRV record
+pub(crate) async fn lookup_srv(domain: &str) -> Result<(String, u16), String> {
+    let resolver = hickory_resolver::Resolver::builder_tokio()
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
+    let response = resolver
+        .srv_lookup(format!("_minecraft._tcp.{domain}."))
+        .await
+        .map_err(|err| err.to_string())?;
+    for record in response.answers() {
+        if let hickory_resolver::proto::rr::RData::SRV(srv) = &record.data {
+            return Ok((srv.target.to_string().trim_end_matches('.').to_string(), srv.port));
         }
-        Err("SRV-запись не найдена".to_string())
-    };
+    }
+    Err("SRV-запись не найдена".to_string())
+}
 
-    match lookup.await {
+async fn resolve_srv() -> (String, u16) {
+    match lookup_srv(crate::config::SERVER_SRV_DOMAIN).await {
         Ok(target) => target,
         Err(_) => (crate::config::SERVER_HOST.to_string(), crate::config::SERVER_PORT),
     }
@@ -61,6 +62,15 @@ pub struct ServerStatusInfo {
     version: String,
     latency_ms: f64,
     motd: String,
+    #[serde(default)]
+    players_sample: Vec<ServerPlayerSample>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ServerPlayerSample {
+    name: String,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 fn status_cache_path() -> std::path::PathBuf {
@@ -105,8 +115,8 @@ async fn get_server_status_live() -> Result<ServerStatusInfo, String> {
     for attempt in 1..=MAX_ATTEMPTS {
         let start = Instant::now();
         match timeout(TIMEOUT, ping()).await {
-            Ok(Ok(value)) => {
-                result = Some((value, start.elapsed().as_secs_f64() * 1000.0));
+            Ok(Ok((value, pong))) => {
+                result = Some((value, pong.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.0)));
                 break;
             }
             Ok(Err(err)) => last_err = err,
@@ -121,6 +131,25 @@ async fn get_server_status_live() -> Result<ServerStatusInfo, String> {
     let players = result.get("players");
     let players_online = players.and_then(|p| p.get("online")).and_then(Value::as_i64).unwrap_or(0);
     let players_max = players.and_then(|p| p.get("max")).and_then(Value::as_i64).unwrap_or(0);
+    let players_sample = players
+        .and_then(|p| p.get("sample"))
+        .and_then(Value::as_array)
+        .map(|sample| {
+            sample
+                .iter()
+                .filter_map(|player| {
+                    let name = player.get("name")?.as_str()?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(ServerPlayerSample {
+                        name: name.to_string(),
+                        id: player.get("id").and_then(Value::as_str).map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let version = result
         .get("version")
         .and_then(|v| v.get("name"))
@@ -129,7 +158,7 @@ async fn get_server_status_live() -> Result<ServerStatusInfo, String> {
         .to_string();
     let motd = result.get("description").map(motd_text).unwrap_or_default();
 
-    Ok(ServerStatusInfo { online: true, players_online, players_max, version, latency_ms, motd })
+    Ok(ServerStatusInfo { online: true, players_online, players_max, version, latency_ms, motd, players_sample })
 }
 
 /// Flattens a chat-component `description` field (plain string, or
@@ -166,9 +195,16 @@ fn motd_text(desc: &Value) -> String {
     clean
 }
 
-async fn ping() -> Result<Value, String> {
+async fn ping() -> Result<(Value, Option<f64>), String> {
     let (host, port) = resolve_target().await;
-    let mut stream = TcpStream::connect((host.as_str(), port)).await.map_err(|err| err.to_string())?;
+    ping_target(&host, port, &host).await
+}
+
+/// One status request to `connect_host:port`, announcing `handshake_host` like the game does
+/// The status and the round trip of the ping packet (what the game's server list shows; the status reply is slower behind a relay)
+pub(crate) async fn ping_target(connect_host: &str, port: u16, handshake_host: &str) -> Result<(Value, Option<f64>), String> {
+    let host = handshake_host;
+    let mut stream = TcpStream::connect((connect_host, port)).await.map_err(|err| err.to_string())?;
     stream.set_nodelay(true).map_err(|err| err.to_string())?;
 
     let mut handshake = Vec::new();
@@ -214,17 +250,30 @@ async fn ping() -> Result<Value, String> {
     let pos = cur.position() as usize;
     let end = pos.checked_add(json_len).filter(|&e| e <= resp.len()).ok_or("Некорректная длина JSON в ответе")?;
 
-    serde_json::from_slice(&resp[pos..end]).map_err(|err| err.to_string())
+    let status: Value = serde_json::from_slice(&resp[pos..end]).map_err(|err| err.to_string())?;
+
+    // the round trip of a ping packet; without an answer the caller falls back to the time of the whole request
+    let mut ping = vec![0x01];
+    ping.extend_from_slice(&0x4c43_i64.to_be_bytes());
+    let start = Instant::now();
+    let pong = match write_packet(&mut stream, &ping).await {
+        Ok(()) => match timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => Some(start.elapsed().as_secs_f64() * 1000.0),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    Ok((status, pong))
 }
 
-async fn write_packet(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+pub(crate) async fn write_packet(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
     let mut packet = Vec::with_capacity(data.len() + 5);
     write_varint(&mut packet, data.len() as i32);
     packet.extend_from_slice(data);
     stream.write_all(&packet).await.map_err(|err| err.to_string())
 }
 
-fn write_varint(buf: &mut Vec<u8>, value: i32) {
+pub(crate) fn write_varint(buf: &mut Vec<u8>, value: i32) {
     let mut v = value as u32;
     loop {
         if v & !0x7F == 0 {

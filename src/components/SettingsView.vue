@@ -1,9 +1,13 @@
 <script setup>
+import { startTour } from '../store/tour.js';
+import { JVM_PROFILES, profileOf, profileRam, recommendedProfile } from '../utils/jvmProfiles.js';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { pushNotification } from '../store/notifications.js';
 import { showConfirmDialog } from '../store/confirmDialog.js';
 import ArmedResetButton from './ArmedResetButton.vue';
 import { applyTranslucent } from '../store/appearance.js';
+import { entryPoints, loadCachedEntryPoints } from '../store/entryPoints.js';
+import EntryPointsModal from './EntryPointsModal.vue';
 
 const scrollEl = ref(null);
 const topFaded = ref(false);
@@ -20,9 +24,26 @@ const ramMax = ref(16);
 const jvmArgs = ref('');
 const onLaunch = ref('hide');
 const autoConnect = ref(false);
+const autoConnectRoute = ref('direct');
+const routes = ref([]);
 const showLogs = ref(false);
 const crashAnalyzer = ref(true);
 const discordRpc = ref(true);
+const notifications = ref(true);
+const autostart = ref(false);
+
+// kept by the system, not in the settings file
+async function toggleAutostart() {
+  const next = !autostart.value;
+  autostart.value = next;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_autostart', { enabled: next });
+  } catch (err) {
+    autostart.value = !next;
+    console.error('failed to change the autostart:', err);
+  }
+}
 const translucent = ref(false);
 const translucencySupported = ref(false);
 const gameDir = ref(null);
@@ -75,11 +96,26 @@ function onResetGameDir() {
   pushNotification('Папка с игрой сброшена');
 }
 
-const DEFAULT_JVM_ARGS = '-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions';
+// Memory and flags in one choice: it sets both, and any change by hand makes it "own"
+const activeProfile = computed(() => profileOf(ram.value, jvmArgs.value, ramMax.value));
+const suggestedProfile = computed(() => recommendedProfile(ramMax.value));
+const profileMenuOpen = ref(false);
+const profileWrapEl = ref(null);
+const profileTriggerEl = ref(null);
+function chooseProfile(profile) {
+  flipSelect(profileTriggerEl.value, () => {
+    ram.value = Math.min(profileRam(profile, ramMax.value), ramMax.value);
+    jvmArgs.value = profile.args;
+    profileMenuOpen.value = false;
+  });
+}
 
+// the reset is the usual profile, flags and memory both, so that the profile shows "Обычный" and not "Свой"
 function onResetJvmArgs() {
-  jvmArgs.value = DEFAULT_JVM_ARGS;
-  pushNotification('Аргументы JVM сброшены');
+  const usual = JVM_PROFILES.find((profile) => profile.id === 'normal');
+  ram.value = Math.min(profileRam(usual, ramMax.value), ramMax.value);
+  jvmArgs.value = usual.args;
+  pushNotification('Выбран профиль «Обычный»');
 }
 
 const ON_LAUNCH_OPTIONS = [
@@ -92,17 +128,50 @@ const onLaunchMenuOpen = ref(false);
 const onLaunchWrapEl = ref(null);
 const onLaunchTriggerEl = ref(null);
 
+const ROUTE_AUTO = { id: 'auto', label: 'Автоматически' };
+const routeOptions = computed(() => [ROUTE_AUTO, ...(routes.value.length ? routes.value : [{ id: 'direct', label: 'Напрямую' }])]);
+const routeLabel = computed(() => routeOptions.value.find((o) => o.id === autoConnectRoute.value)?.label ?? 'Напрямую');
+const routeHint = computed(() => {
+  if (autoConnectRoute.value === 'auto') return 'Туда, куда советует последняя проверка подключения, иначе напрямую';
+  const route = routes.value.find((r) => r.id === autoConnectRoute.value);
+  return route ? `Адрес: ${route.host}` : 'Через какой путь заходить на сервер';
+});
+const routeMenuOpen = ref(false);
+const routeWrapEl = ref(null);
+const routeTriggerEl = ref(null);
+
+// the row that appears with the toggle clips its content while it grows, but must not clip the open list
+const routeSettled = ref(autoConnect.value);
+let routeSettleTimer = null;
+watch(autoConnect, (on) => {
+  clearTimeout(routeSettleTimer);
+  routeSettled.value = false;
+  if (!on) routeMenuOpen.value = false;
+  else routeSettleTimer = setTimeout(() => (routeSettled.value = true), 320);
+});
+
 // FLIP: measure the width before/after so the trigger button animates instead of snapping
 function selectOnLaunch(value) {
-  const el = onLaunchTriggerEl.value;
-  if (!el) {
+  flipSelect(onLaunchTriggerEl.value, () => {
     onLaunch.value = value;
     onLaunchMenuOpen.value = false;
+  });
+}
+
+function selectRoute(id) {
+  flipSelect(routeTriggerEl.value, () => {
+    autoConnectRoute.value = id;
+    routeMenuOpen.value = false;
+  });
+}
+
+function flipSelect(el, apply) {
+  if (!el) {
+    apply();
     return;
   }
   const fromWidth = el.getBoundingClientRect().width;
-  onLaunch.value = value;
-  onLaunchMenuOpen.value = false;
+  apply();
 
   nextTick(() => {
     el.style.transition = 'none';
@@ -127,8 +196,30 @@ function handleOutsideClick(event) {
   if (onLaunchMenuOpen.value && onLaunchWrapEl.value && !onLaunchWrapEl.value.contains(event.target)) {
     onLaunchMenuOpen.value = false;
   }
+  if (routeMenuOpen.value && routeWrapEl.value && !routeWrapEl.value.contains(event.target)) {
+    routeMenuOpen.value = false;
+  }
+  if (profileMenuOpen.value && profileWrapEl.value && !profileWrapEl.value.contains(event.target)) {
+    profileMenuOpen.value = false;
+  }
 }
 onMounted(() => document.addEventListener('click', handleOutsideClick));
+
+onMounted(loadCachedEntryPoints);
+const entryModalOpen = ref(false);
+
+const entrySummary = computed(() => {
+  const probe = entryPoints.probe;
+  if (!probe) return 'Сравнит пинг и стабильность разных путей к серверу';
+  const best = probe.points.find((p) => p.id === probe.best);
+  if (!best) return 'Сервер не отвечает ни по одному пути';
+  const ms = best.ping_ms == null ? '' : `, ${Math.round(best.ping_ms)} мс`;
+  if (probe.preliminary) return 'Пока мало данных, проверьте ещё раз';
+  if (probe.suggestion) return `Лучше всего сейчас: ${best.label}${ms}`;
+  if (best.id === 'direct') return `Лучше всего подключаться напрямую${ms}`;
+  return 'Прямое подключение подходит, другие не лучше';
+});
+
 onUnmounted(() => document.removeEventListener('click', handleOutsideClick));
 
 const settingsLoaded = ref(false);
@@ -146,9 +237,14 @@ onMounted(async () => {
   jvmArgs.value = settings.jvm_args;
   onLaunch.value = settings.on_launch;
   autoConnect.value = settings.auto_connect;
+  autoConnectRoute.value = settings.auto_connect_route ?? 'direct';
+  routeSettled.value = settings.auto_connect;
+  invoke('get_entry_routes').then((list) => (routes.value = list ?? []), (err) => console.error('failed to read the routes:', err));
   showLogs.value = settings.show_logs;
   crashAnalyzer.value = settings.crash_analyzer;
   discordRpc.value = settings.discord_rpc;
+  notifications.value = settings.notifications ?? true;
+  invoke('get_autostart').then((on) => (autostart.value = !!on), () => {});
   translucent.value = settings.translucent;
   translucencySupported.value = await invoke('get_translucency_support');
   gameDir.value = settings.game_dir;
@@ -168,7 +264,7 @@ watch(translucent, (on) => {
   if (settingsLoaded.value && translucencySupported.value) applyTranslucent(on, { animate: true });
 });
 
-watch([ram, jvmArgs, onLaunch, autoConnect, showLogs, crashAnalyzer, discordRpc, translucent, gameDir], () => {
+watch([ram, jvmArgs, onLaunch, autoConnect, autoConnectRoute, showLogs, crashAnalyzer, discordRpc, notifications, translucent, gameDir], () => {
   if (!settingsLoaded.value || !window.__TAURI_INTERNALS__) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
@@ -179,9 +275,11 @@ watch([ram, jvmArgs, onLaunch, autoConnect, showLogs, crashAnalyzer, discordRpc,
         jvm_args: jvmArgs.value,
         on_launch: onLaunch.value,
         auto_connect: autoConnect.value,
+        auto_connect_route: autoConnectRoute.value,
         show_logs: showLogs.value,
         crash_analyzer: crashAnalyzer.value,
         discord_rpc: discordRpc.value,
+        notifications: notifications.value,
         translucent: translucent.value,
         game_dir: gameDir.value,
       },
@@ -216,12 +314,42 @@ onUnmounted(() => {
       <h2>Ресурсы</h2>
       <div class="row">
         <div class="row-text">
+          <span class="row-title">Профиль производительности</span>
+          <Transition name="sub" mode="out-in">
+            <span :key="activeProfile?.id ?? 'own'" class="row-sub">{{ activeProfile ? activeProfile.hint : 'Свои значения памяти и флагов, выбранные вручную' }}</span>
+          </Transition>
+        </div>
+        <div class="dropdown-wrap" ref="profileWrapEl">
+          <button class="dropdown-trigger" ref="profileTriggerEl" @click="profileMenuOpen = !profileMenuOpen">
+            {{ activeProfile ? activeProfile.label : 'Свой' }}
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" :class="{ open: profileMenuOpen }"><path d="M7 10l5 5 5-5H7Z"/></svg>
+          </button>
+          <Transition name="dropdown">
+            <div v-if="profileMenuOpen" class="dropdown-menu wide">
+              <button
+                v-for="profile in JVM_PROFILES"
+                :key="profile.id"
+                class="dropdown-item"
+                :class="{ active: activeProfile?.id === profile.id }"
+                @click="chooseProfile(profile)"
+              >
+                {{ profile.label }}
+                <span v-if="suggestedProfile.id === profile.id" class="profile-rec">для вашего ПК</span>
+              </button>
+            </div>
+          </Transition>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-text">
           <span class="row-title">Выделено памяти</span>
           <span class="row-sub">Рекомендуем не больше половины от общего объёма ОЗУ</span>
         </div>
         <div class="ram-control">
           <input
             type="range"
+            aria-label="Выделено памяти"
+            :aria-valuetext="`${ram} ГБ`"
             min="1"
             :max="ramMax"
             step="1"
@@ -243,8 +371,8 @@ onUnmounted(() => {
           <span class="row-sub">Дополнительные флаги для запуска Java</span>
         </div>
         <div class="path-row">
-          <input type="text" class="text-input mono" v-model="jvmArgs" spellcheck="false" />
-          <ArmedResetButton title="Сбросить к значению по умолчанию" @confirm="onResetJvmArgs" />
+          <input type="text" class="text-input mono" v-model="jvmArgs" aria-label="Аргументы JVM" spellcheck="false" />
+          <ArmedResetButton title="Вернуть профиль «Обычный»" @confirm="onResetJvmArgs" />
         </div>
       </div>
       <div class="row row-col">
@@ -292,16 +420,45 @@ onUnmounted(() => {
           <span class="row-title">Автоподключение к lemicraft.ru</span>
           <span class="row-sub">Сразу зайти на сервер при запуске игры</span>
         </div>
-        <button class="toggle" :class="{ on: autoConnect }" @click="autoConnect = !autoConnect">
+        <button class="toggle" role="switch" :aria-checked="autoConnect" aria-label="Автоподключение к lemicraft.ru" :class="{ on: autoConnect }" @click="autoConnect = !autoConnect">
           <span class="knob"></span>
         </button>
+      </div>
+      <div class="route-wrap" :class="{ expanded: autoConnect, settled: routeSettled }">
+        <div class="route-inner">
+          <div class="row">
+            <div class="row-text">
+              <span class="row-title">Подключаться через</span>
+              <Transition name="sub" mode="out-in"><span :key="routeHint" class="row-sub">{{ routeHint }}</span></Transition>
+            </div>
+            <div class="dropdown-wrap" ref="routeWrapEl">
+              <button class="dropdown-trigger" ref="routeTriggerEl" :tabindex="autoConnect ? 0 : -1" @click="routeMenuOpen = !routeMenuOpen">
+                {{ routeLabel }}
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" :class="{ open: routeMenuOpen }"><path d="M7 10l5 5 5-5H7Z"/></svg>
+              </button>
+              <Transition name="dropdown">
+                <div v-if="routeMenuOpen" class="dropdown-menu">
+                  <button
+                    v-for="opt in routeOptions"
+                    :key="opt.id"
+                    class="dropdown-item"
+                    :class="{ active: autoConnectRoute === opt.id }"
+                    @click="selectRoute(opt.id)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </Transition>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="row">
         <div class="row-text">
           <span class="row-title">Показывать окно с логами</span>
           <span class="row-sub">Открывать окно логов игры автоматически при запуске</span>
         </div>
-        <button class="toggle" :class="{ on: showLogs }" @click="showLogs = !showLogs">
+        <button class="toggle" role="switch" :aria-checked="showLogs" aria-label="Показывать окно с логами" :class="{ on: showLogs }" @click="showLogs = !showLogs">
           <span class="knob"></span>
         </button>
       </div>
@@ -310,7 +467,7 @@ onUnmounted(() => {
           <span class="row-title">Анализатор крашей</span>
           <span class="row-sub">Открывать окно логов, если игра завершилась аварийно</span>
         </div>
-        <button class="toggle" :class="{ on: crashAnalyzer }" @click="crashAnalyzer = !crashAnalyzer">
+        <button class="toggle" role="switch" :aria-checked="crashAnalyzer" aria-label="Анализатор крашей" :class="{ on: crashAnalyzer }" @click="crashAnalyzer = !crashAnalyzer">
           <span class="knob"></span>
         </button>
       </div>
@@ -319,9 +476,38 @@ onUnmounted(() => {
           <span class="row-title">Discord Rich Presence</span>
           <span class="row-sub">Показывать в статусе Discord, что вы играете на LemiCraft</span>
         </div>
-        <button class="toggle" :class="{ on: discordRpc }" @click="discordRpc = !discordRpc">
+        <button class="toggle" role="switch" :aria-checked="discordRpc" aria-label="Discord Rich Presence" :class="{ on: discordRpc }" @click="discordRpc = !discordRpc">
           <span class="knob"></span>
         </button>
+      </div>
+      <div class="row">
+        <div class="row-text">
+          <span class="row-title">Уведомления</span>
+          <span class="row-sub">О новых новостях, пока лаунчер свёрнут</span>
+        </div>
+        <button class="toggle" role="switch" :aria-checked="notifications" aria-label="Уведомления" :class="{ on: notifications }" @click="notifications = !notifications">
+          <span class="knob"></span>
+        </button>
+      </div>
+      <div class="row">
+        <div class="row-text">
+          <span class="row-title">Запускать вместе с системой</span>
+          <span class="row-sub">Лаунчер откроется свёрнутым при входе в систему</span>
+        </div>
+        <button class="toggle" role="switch" :aria-checked="autostart" aria-label="Запускать вместе с системой" :class="{ on: autostart }" @click="toggleAutostart">
+          <span class="knob"></span>
+        </button>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>Подключение</h2>
+      <div class="row">
+        <div class="row-text">
+          <span class="row-title">Подбор подключения</span>
+          <Transition name="sub" mode="out-in"><span :key="entrySummary" class="row-sub">{{ entrySummary }}</span></Transition>
+        </div>
+        <button class="browse-btn" @click="entryModalOpen = true">Открыть</button>
       </div>
     </section>
 
@@ -332,7 +518,7 @@ onUnmounted(() => {
           <span class="row-title">Полупрозрачный фон</span>
           <span class="row-sub">Размытый фон окна, сквозь который видны обои и окна позади</span>
         </div>
-        <button class="toggle" :class="{ on: translucent }" @click="translucent = !translucent">
+        <button class="toggle" role="switch" :aria-checked="translucent" aria-label="Полупрозрачный фон" :class="{ on: translucent }" @click="translucent = !translucent">
           <span class="knob"></span>
         </button>
       </div>
@@ -340,6 +526,13 @@ onUnmounted(() => {
 
     <section class="group">
       <h2>О лаунчере</h2>
+      <div class="row">
+        <div class="row-text">
+          <span class="row-title">Экскурсия по лаунчеру</span>
+          <span class="row-sub">Покажет, что где находится, и поможет войти, выбрать скин и запустить игру</span>
+        </div>
+        <button class="browse-btn" @click="startTour">Пройти заново</button>
+      </div>
       <div class="row">
         <div class="row-text">
           <span class="row-title">Версия</span>
@@ -355,6 +548,7 @@ onUnmounted(() => {
     </div>
 
     </div>
+    <EntryPointsModal v-model="entryModalOpen" />
   </div>
 </template>
 
@@ -494,6 +688,27 @@ onUnmounted(() => {
   border-top: none;
 }
 
+/* grows open with the toggle; its content is clipped only while that happens, so the open list is not */
+.route-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.28s ease;
+}
+.route-wrap.expanded {
+  grid-template-rows: 1fr;
+}
+.route-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.route-wrap:not(.expanded) .route-inner {
+  visibility: hidden;
+  transition: visibility 0s 0.28s;
+}
+.route-wrap.settled .route-inner {
+  overflow: visible;
+}
+
 .row-text {
   display: flex;
   flex-direction: column;
@@ -511,12 +726,13 @@ onUnmounted(() => {
   width: 100%;
   flex: 1;
   min-width: 0;
-  padding: 9px 12px;
+  padding: 0 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
   font-size: 13px;
+  min-height: 36px;
 }
 .text-input:focus {
   border-color: var(--accent);
@@ -544,15 +760,19 @@ onUnmounted(() => {
 
 .browse-btn {
   flex-shrink: 0;
-  padding: 9px 14px;
+  padding: 0 16px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.15s ease;
+  transition: background 0.15s ease, transform var(--d-fast) var(--ease-out);
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .browse-btn:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -573,6 +793,44 @@ onUnmounted(() => {
   color: var(--text-muted);
 }
 
+/* a hint that changes with the choice fades into the new text */
+/* a menu whose items carry a note is as wide as its widest item, and no item breaks into two lines */
+.dropdown-menu.wide {
+  min-width: max-content;
+}
+.dropdown-menu.wide .dropdown-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 18px;
+  white-space: nowrap;
+}
+.profile-rec {
+  margin-left: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-faint);
+}
+.sub-enter-active {
+  transition: opacity 0.24s ease, transform 0.26s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.sub-leave-active {
+  transition: opacity 0.12s ease;
+}
+.sub-enter-from {
+  opacity: 0;
+  transform: translateY(3px);
+}
+.sub-leave-to {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sub-enter-active,
+  .sub-leave-active {
+    transition: none;
+  }
+}
+
 .ram-control {
   display: flex;
   align-items: center;
@@ -582,6 +840,7 @@ onUnmounted(() => {
 
 .ram-control input[type='range'] {
   width: 140px;
+  height: 24px;
   accent-color: var(--accent);
 }
 .ram-control input[type='range']::-webkit-slider-thumb {
@@ -615,8 +874,8 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 14px;
-  border-radius: 9px;
+  padding: 0 14px;
+  border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
@@ -626,6 +885,7 @@ onUnmounted(() => {
   white-space: nowrap;
   overflow: hidden;
   transition: background 0.15s ease, width 0.22s ease;
+  min-height: 36px;
 }
 .dropdown-trigger:hover {
   background: var(--surface-hover);
@@ -715,6 +975,7 @@ onUnmounted(() => {
   font-size: 13px;
   color: var(--text-muted);
 }
+
 
 @media (prefers-reduced-motion: reduce) {
   .group {

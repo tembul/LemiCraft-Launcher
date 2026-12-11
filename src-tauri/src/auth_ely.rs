@@ -32,6 +32,10 @@ struct ElyExchangeResponse {
     success: bool,
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
+    #[serde(rename = "refreshToken")]
+    refresh_token: Option<String>,
+    #[serde(rename = "expiresIn")]
+    expires_in: Option<u64>,
     username: Option<String>,
     uuid: Option<String>,
     error: Option<String>,
@@ -79,10 +83,7 @@ fn bind_callback_port(port: u16) -> Result<TcpListener, String> {
 }
 
 fn run_login(app: &AppHandle, attempt: u64) -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|err| err.to_string())?;
+    let client = crate::http::blocking();
 
     let auth = client
         .get(format!("{API_BASE}/auth/ely/url"))
@@ -111,6 +112,12 @@ fn run_login(app: &AppHandle, attempt: u64) -> Result<(), String> {
     if !exchange.success {
         return Err(exchange.error.unwrap_or_else(|| "Вход через ely.by не удался".to_string()));
     }
+    // logs the lifetime and whether a refresh token came, never the tokens
+    log::info!(
+        "Ely.by exchange: expiresIn={:?}, refresh token {}",
+        exchange.expires_in,
+        if exchange.refresh_token.is_some() { "present" } else { "absent" }
+    );
     let (access_token, username, uuid) = (
         exchange.access_token.ok_or("Ответ сервера без accessToken")?,
         exchange.username.ok_or("Ответ сервера без username")?,
@@ -128,7 +135,14 @@ fn run_login(app: &AppHandle, attempt: u64) -> Result<(), String> {
     if LOGIN_ATTEMPT.load(Ordering::SeqCst) != attempt {
         return Err("Вход отменён".to_string());
     }
-    let stored = StoredAccount::ElyBy { uuid, username, access_token, skin_url };
+    let stored = StoredAccount::ElyBy {
+        uuid,
+        username,
+        access_token,
+        skin_url,
+        refresh_token: exchange.refresh_token,
+        expires_at: exchange.expires_in.map(|seconds| crate::auth::now_unix() + seconds),
+    };
     save_account(&stored)?;
 
     let _ = app.emit("auth-success", crate::auth::AccountInfo::from(&stored));
@@ -136,15 +150,12 @@ fn run_login(app: &AppHandle, attempt: u64) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
 fn find_port_owner(port: u16) -> Option<String> {
-    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
 
     let mut netstat_cmd = std::process::Command::new("netstat");
     netstat_cmd.args(["-ano", "-p", "TCP"]);
-    #[cfg(windows)]
     netstat_cmd.creation_flags(CREATE_NO_WINDOW);
     let output = netstat_cmd.output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -168,7 +179,6 @@ fn find_port_owner(port: u16) -> Option<String> {
 
     let mut tasklist_cmd = std::process::Command::new("tasklist");
     tasklist_cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
-    #[cfg(windows)]
     tasklist_cmd.creation_flags(CREATE_NO_WINDOW);
     let tasklist = tasklist_cmd.output().ok()?;
     let tasklist_text = String::from_utf8_lossy(&tasklist.stdout);
@@ -178,6 +188,21 @@ fn find_port_owner(port: u16) -> Option<String> {
     } else {
         Some(name)
     }
+}
+
+#[cfg(not(windows))]
+fn find_port_owner(port: u16) -> Option<String> {
+    let output = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines().skip(1) {
+        if let Some(cmd) = line.split_whitespace().next() {
+            return Some(cmd.to_string());
+        }
+    }
+    None
 }
 
 fn parse_redirect_uri(redirect_uri: &str) -> Result<(u16, String), String> {
@@ -210,15 +235,14 @@ fn accept_one_callback(listener: &TcpListener, expected_path: &str, expected_sta
 
                 let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 
-                // Ignore a connection whose state doesn't match — otherwise another local
-                // process racing this port could abort a real login before it arrives (DoS)
+                // Ignore a mismatched state: a local process racing this port could otherwise abort a real login (DoS)
                 if params.get("state").map(String::as_str) != Some(expected_state) {
                     let _ = write_response(&mut stream, 404, "Not found");
                     continue;
                 }
 
                 if let Some(err) = params.get("error") {
-                    let message = params.get("error_description").cloned().unwrap_or_else(|| err.clone());
+                    let message = crate::auth::oauth_error("Ely.by", Some(err), params.get("error_description").map(String::as_str));
                     let _ = write_response(&mut stream, 200, &success_page(false));
                     return Err(message);
                 }

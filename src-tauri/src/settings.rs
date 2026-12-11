@@ -13,6 +13,9 @@ pub struct LauncherSettings {
     pub jvm_args: String,
     #[serde(default)]
     pub auto_connect: bool,
+    // The way into the server the auto-connect uses: "direct", "de", "nl", "ru", or "auto" for the one the last check recommended
+    #[serde(default = "default_route")]
+    pub auto_connect_route: String,
     // "none" | "hide" | "close" — what happens to the window once the game process starts
     #[serde(default = "default_on_launch")]
     pub on_launch: String,
@@ -24,8 +27,10 @@ pub struct LauncherSettings {
     pub crash_analyzer: bool,
     #[serde(default = "default_true")]
     pub discord_rpc: bool,
-    #[serde(default)]
+    #[serde(default = "default_translucent")]
     pub translucent: bool,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
 }
 
 fn default_ram_gb() -> u32 {
@@ -36,8 +41,19 @@ fn default_true() -> bool {
     true
 }
 
+fn default_translucent() -> bool {
+    #[cfg(target_os = "macos")]
+    { true }
+    #[cfg(not(target_os = "macos"))]
+    { false }
+}
+
 fn default_jvm_args() -> String {
     "-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions".to_string()
+}
+
+fn default_route() -> String {
+    "direct".to_string()
 }
 
 fn default_on_launch() -> String {
@@ -50,12 +66,14 @@ impl Default for LauncherSettings {
             ram_gb: default_ram_gb(),
             jvm_args: default_jvm_args(),
             auto_connect: false,
+            auto_connect_route: default_route(),
             on_launch: default_on_launch(),
             game_dir: None,
             show_logs: false,
             crash_analyzer: true,
             discord_rpc: true,
-            translucent: false,
+            translucent: default_translucent(),
+            notifications: true,
         }
     }
 }

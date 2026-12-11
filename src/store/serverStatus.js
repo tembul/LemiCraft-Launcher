@@ -9,6 +9,9 @@ export const serverStatus = reactive({
   maxPlayers: null,
   version: '',
   ping: null,
+  playersSample: [],
+  // a check asked for by the player (a click on the ping)
+  checking: false,
 });
 
 let pollTimer = null;
@@ -20,6 +23,7 @@ function applyStatus(status) {
   serverStatus.maxPlayers = status.players_max;
   serverStatus.version = status.version;
   serverStatus.ping = Math.round(status.latency_ms);
+  serverStatus.playersSample = Array.isArray(status.players_sample) ? status.players_sample : [];
 }
 
 export async function fetchServerStatus() {
@@ -42,6 +46,21 @@ export async function fetchServerStatus() {
     serverStatus.online = false;
   } finally {
     serverStatus.loaded = true;
+  }
+}
+
+// A click on the ping: asks again, and shows for a moment that it did (a reply in a tenth of a second would pass unseen)
+const MIN_CHECK_SHOWN_MS = 700;
+export async function recheckServerStatus() {
+  if (serverStatus.checking) return;
+  serverStatus.checking = true;
+  const started = Date.now();
+  try {
+    await fetchServerStatus();
+  } finally {
+    const left = MIN_CHECK_SHOWN_MS - (Date.now() - started);
+    if (left > 0) await new Promise((resolve) => setTimeout(resolve, left));
+    serverStatus.checking = false;
   }
 }
 

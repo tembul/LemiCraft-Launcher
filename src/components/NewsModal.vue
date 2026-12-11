@@ -1,4 +1,5 @@
 <script setup>
+import { proxiedImageOnError } from '../utils/imageFallback.js';
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { parseBlocks, parseInline, replaceDiscordTimestamps } from '../utils/newsMarkdown.js';
 import { pushNotification } from '../store/notifications.js';
@@ -15,10 +16,17 @@ const bottomFaded = ref(false);
 function onScroll() {
   const el = scrollEl.value;
   if (!el) return;
-  topFaded.value = el.scrollTop > 4;
+  // The top fade is for text that scrolls away under the edge. Over the cover picture it showed as a pale band,
+  // so it waits until the picture has scrolled out
+  const cover = el.querySelector('.cover');
+  topFaded.value = el.scrollTop > (cover ? cover.offsetHeight - 8 : 4);
   bottomFaded.value = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
 }
-onMounted(() => nextTick(onScroll));
+onMounted(() => {
+  nextTick(onScroll);
+  // a picture that was already there has loaded before the listener could hear it
+  scrollEl.value?.querySelectorAll('img.fade-img').forEach((img) => img.complete && img.classList.add('ready'));
+});
 
 const blocks = computed(() => parseBlocks(props.item.content, props.item.title).map((b) => ({
   ...b,
@@ -52,7 +60,7 @@ async function openExternal(target) {
 
       <div class="modal-scroll" ref="scrollEl" @scroll="onScroll">
         <div v-if="item.imageUrl" class="cover">
-          <img :src="item.imageUrl" alt="" />
+          <img class="fade-img" :src="item.imageUrl" alt="" @load="$event.target.classList.add('ready')" @error="proxiedImageOnError" />
         </div>
 
         <div class="body">
@@ -68,13 +76,14 @@ async function openExternal(target) {
                 {{ t.text }}
               </a>
               <span v-else-if="t.kind === 'mention'" class="mention">{{ t.text }}</span>
+              <img v-else-if="t.kind === 'emoji'" class="emoji" :src="t.src" :alt="`:${t.name}:`" :title="`:${t.name}:`" />
               <template v-else>{{ t.text }}</template>
             </template>
           </h1>
 
           <div class="author-row">
             <div class="avatar" v-if="item.authorAvatarUrl">
-              <img :src="item.authorAvatarUrl" alt="" />
+              <img class="fade-img" :src="item.authorAvatarUrl" alt="" @load="$event.target.classList.add('ready')" @error="proxiedImageOnError" />
             </div>
             <div class="avatar avatar-fallback" v-else>{{ (item.author || '?').charAt(0) }}</div>
             <div class="author-text">
@@ -90,6 +99,7 @@ async function openExternal(target) {
               </component>
               <blockquote v-else-if="block.type === 'quote'" class="md-quote"><InlineTokens :tokens="block.inline" @open-link="openExternal" /></blockquote>
               <pre v-else-if="block.type === 'code'" class="md-code">{{ block.text }}</pre>
+              <p v-else-if="block.type === 'subtext'" class="md-subtext"><InlineTokens :tokens="block.inline" @open-link="openExternal" /></p>
               <p v-else class="md-paragraph">
                 <template v-for="(line, li) in block.lines" :key="li">
                   <InlineTokens :tokens="line" @open-link="openExternal" />
@@ -168,7 +178,8 @@ async function openExternal(target) {
   position: absolute;
   left: 1px;
   right: 1px;
-  height: 16px;
+  /* tall enough that a line cut by the edge is gone before the edge, not sliced through its letters */
+  height: 34px;
   pointer-events: none;
   opacity: 0;
   transition: opacity 0.2s ease;
@@ -194,6 +205,21 @@ async function openExternal(target) {
   overflow-y: auto;
   overflow-x: hidden;
   border-radius: var(--radius-lg);
+}
+
+/* a picture comes in when it has loaded, over the colour of its place, instead of appearing in one go */
+.fade-img {
+  opacity: 0;
+  transition: opacity 0.45s ease;
+}
+.fade-img.ready {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fade-img {
+    opacity: 1;
+    transition: none;
+  }
 }
 
 .cover {
@@ -270,6 +296,18 @@ async function openExternal(target) {
   color: var(--text-faint);
 }
 
+.md-subtext {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.emoji {
+  height: 1.25em;
+  width: auto;
+  vertical-align: -0.25em;
+}
+
 .mention {
   background: rgba(88, 101, 242, 0.2);
   color: #939dff;
@@ -318,7 +356,7 @@ async function openExternal(target) {
   color: var(--text);
 }
 .author-role {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-faint);
 }
 

@@ -27,10 +27,7 @@ pub struct ModCatalogEntry {
 }
 
 fn timed_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_default()
+    crate::http::blocking()
 }
 
 
@@ -281,8 +278,7 @@ fn download_bytes(client: &reqwest::blocking::Client, code: &str) -> Result<Vec<
         return Err("Файл мода подозрительно велик".to_string());
     }
     let bytes = res.bytes().map_err(|err| err.to_string())?;
-    // Content-Length is absent for a chunked response, so the check above alone doesn't bound
-    // that case — this backstops it the same way fetch_skin_data_uri's post-download check does
+    // Content-Length is absent for chunked responses, so this backstops the check above, like fetch_skin_data_uri's
     if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
         return Err("Файл мода подозрительно велик".to_string());
     }
@@ -356,8 +352,7 @@ pub async fn install_mods(app: AppHandle, ids: Vec<String>) -> Result<(), String
 
         let mut state = load_state();
 
-        // Checked against the full resulting set (existing + newly resolved deps), not just the
-        // clicked id — the frontend only inspects the clicked entry's own `conflicts` list
+        // Checked against the full resulting set (existing + resolved deps); the frontend only inspects the clicked entry's `conflicts`
         let final_set: HashSet<&str> = state.keys().map(String::as_str).chain(resolved.iter().map(String::as_str)).collect();
         for id in &final_set {
             if let Some(entry) = by_id.get(id) {
@@ -380,8 +375,7 @@ pub async fn install_mods(app: AppHandle, ids: Vec<String>) -> Result<(), String
             if !files.is_empty() {
                 let version = by_id.get(id.as_str()).map(|m| m.version.clone()).unwrap_or_default();
                 state.insert(id.clone(), InstalledMod { files, version });
-                // Persisted after every mod, not just once at the end — a later mod failing
-                // in this same batch must not discard the ones that already succeeded
+                // Persisted after every mod, so a later failure in the batch doesn't discard the ones that succeeded
                 save_state(&state)?;
             }
         }
@@ -396,8 +390,7 @@ pub async fn uninstall_mod(id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut state = load_state();
 
-        // Not individually tracked — either untouched, or only present as part of the
-        // official pack, which has no per-id file mapping and can't be split apart safely
+        // Not individually tracked: untouched, or only part of the official pack, which has no per-id mapping
         if !state.contains_key(&id) {
             if let Some(pack) = load_official_pack_state() {
                 if pack.minimal_mods.iter().any(|m| m == &id) {
@@ -419,8 +412,7 @@ pub async fn uninstall_mod(id: String) -> Result<(), String> {
             return Err(format!("От этого мода зависят: {}", dependents.join(", ")));
         }
 
-        // Delete the files BEFORE touching `state` — on partial failure the mod must stay
-        // tracked so retry works, rather than being marked gone while its jar still exists
+        // Delete the files BEFORE touching `state`: on partial failure the mod stays tracked, so a retry works
         let entry = state.get(&id).cloned().unwrap_or_default();
         let mods_dir = minecraft_dir().join("mods");
         let mut delete_failed = false;
@@ -518,8 +510,7 @@ fn official_pack_state_path() -> PathBuf {
 fn load_official_pack_state() -> Option<OfficialPackState> {
     let state: OfficialPackState =
         std::fs::read_to_string(official_pack_state_path()).ok().and_then(|json| serde_json::from_str(&json).ok())?;
-    // Mirrors load_state()'s self-healing — if no tracked file is present, stop reporting the
-    // pack as installed (`.any()` on an empty list is false, so an empty list hits this too)
+    // Mirrors load_state()'s self-healing: with no tracked file present (or an empty list) the pack stops counting as installed
     let mods_dir = minecraft_dir().join("mods");
     if !state.files.iter().any(|f| mods_dir.join(f).is_file()) {
         return None;
@@ -541,8 +532,7 @@ pub async fn get_installed_official_pack_version() -> Option<String> {
 #[tauri::command]
 pub async fn uninstall_official_pack() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
-        // Delete files BEFORE removing the state file — on a partial failure the pack must
-        // stay tracked so a retry (or load_official_pack_state's self-heal) can still see it
+        // Delete files BEFORE removing the state file: on partial failure the pack stays tracked, so a retry still sees it
         if let Some(pack) = load_official_pack_state() {
             let mods_dir = minecraft_dir().join("mods");
             let mut delete_failed = false;
@@ -570,8 +560,7 @@ pub async fn uninstall_official_pack() -> Result<(), String> {
 #[tauri::command]
 pub async fn apply_official_pack(app: AppHandle, download_url: String, version: String, minimal_mods: Vec<String>, file_size: u64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        // The pack bundles many mods and can take longer than timed_client()'s 20s timeout, so this
-        // retries a few bounded attempts instead of one long wait — same shape as game.rs's install()
+        // The pack can take longer than timed_client()'s 20s, so retry a few bounded attempts, like game.rs's install()
         const PACK_DOWNLOAD_ATTEMPTS: u32 = 3;
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
@@ -610,8 +599,7 @@ pub async fn apply_official_pack(app: AppHandle, download_url: String, version: 
         let previous = load_official_pack_state();
         let files = extract_mods_zip(&bytes, &mods_dir)?;
 
-        // Files that existed in the previous pack version but aren't in this one must be
-        // removed explicitly — extraction only ever adds/overwrites, it never deletes
+        // Files of the previous pack version missing from this one are removed explicitly; extraction only adds/overwrites
         if let Some(prev) = &previous {
             for f in &prev.files {
                 if !files.contains(f) {
@@ -630,16 +618,31 @@ pub async fn apply_official_pack(app: AppHandle, download_url: String, version: 
 
 // A code's zip has no file->id mapping, so like OfficialPackState it's tracked and removed as one unit
 #[derive(Serialize, Deserialize, Clone, Default)]
-struct ImportBundleState {
-    files: Vec<String>,
-    mod_ids: Vec<String>,
+pub(crate) struct ImportBundleState {
+    pub(crate) files: Vec<String>,
+    pub(crate) mod_ids: Vec<String>,
+    /// Where a Modrinth pack came from, when it was taken by a link: lets the launcher say that a newer one is out
+    #[serde(default)]
+    pub(crate) source: Option<PackSource>,
+    /// Name and version of an installed Modrinth pack, to show what is installed
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) version: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct PackSource {
+    pub(crate) project: String,
+    pub(crate) version_id: String,
+    pub(crate) version_number: String,
 }
 
 fn import_bundle_state_path() -> PathBuf {
     game_dir().join("import_bundle_state.json")
 }
 
-fn load_import_bundle_state() -> Option<ImportBundleState> {
+pub(crate) fn load_import_bundle_state() -> Option<ImportBundleState> {
     let state: ImportBundleState =
         std::fs::read_to_string(import_bundle_state_path()).ok().and_then(|json| serde_json::from_str(&json).ok())?;
     // Plain relative paths only: joining an absolute or ".." entry before remove_file would escape minecraft_dir
@@ -650,6 +653,9 @@ fn load_import_bundle_state() -> Option<ImportBundleState> {
             .filter(|f| Path::new(f).components().all(|c| matches!(c, std::path::Component::Normal(_))))
             .collect(),
         mod_ids: state.mod_ids,
+        source: state.source,
+        name: state.name,
+        version: state.version,
     };
     // Jar-based like load_official_pack_state: config/options.txt get recreated by the game, so they can't count as installed
     let minecraft_dir = minecraft_dir();
@@ -661,7 +667,7 @@ fn load_import_bundle_state() -> Option<ImportBundleState> {
     Some(state)
 }
 
-fn save_import_bundle_state(state: &ImportBundleState) -> Result<(), String> {
+pub(crate) fn save_import_bundle_state(state: &ImportBundleState) -> Result<(), String> {
     let json = serde_json::to_string_pretty(state).map_err(|err| err.to_string())?;
     std::fs::create_dir_all(game_dir()).map_err(|err| err.to_string())?;
     std::fs::write(import_bundle_state_path(), json).map_err(|err| err.to_string())
@@ -713,7 +719,9 @@ pub async fn get_installed_import_bundle() -> Option<Vec<String>> {
 
 #[tauri::command]
 pub async fn uninstall_import_bundle() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    let lock = crate::mrpack::ImportLock::acquire()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = lock;
         if let Some(bundle) = load_import_bundle_state() {
             let minecraft_dir = minecraft_dir();
             let mut delete_failed = false;
@@ -740,14 +748,15 @@ pub async fn uninstall_import_bundle() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn apply_import_bundle(code: String, mod_ids: Vec<String>) -> Result<(), String> {
+    let lock = crate::mrpack::ImportLock::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = lock;
         let client = timed_client();
         let bytes = download_bytes(&client, &code)?;
         let minecraft_dir = minecraft_dir();
 
-        // An individually installed copy of a mod the code brings would leave two jars of one id (Fabric refuses
-        // to start), so the old copy goes — after the download, and before extraction so load_state() doesn't
-        // mistake the new jars for individually installed mods
+        // An individually installed copy of a mod the code brings would leave two jars of one id (Fabric refuses to start),
+        // so it goes after the download and before extraction, so load_state() doesn't mistake the new jars for individual mods
         let mut state = load_state();
         let mods_dir = minecraft_dir.join("mods");
         let mut state_changed = false;
@@ -777,7 +786,7 @@ pub async fn apply_import_bundle(code: String, mod_ids: Vec<String>) -> Result<(
             }
         }
 
-        save_import_bundle_state(&ImportBundleState { files: new_files, mod_ids })
+        save_import_bundle_state(&ImportBundleState { files: new_files, mod_ids, ..Default::default() })
     })
     .await
     .map_err(|err| err.to_string())?

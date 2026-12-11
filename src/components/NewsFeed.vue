@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { proxiedImageOnError } from '../utils/imageFallback.js';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import NewsModal from './NewsModal.vue';
 import { parseInline, previewText, replaceDiscordTimestamps, shortDisplayTitle } from '../utils/newsMarkdown.js';
-import { newsState, fetchNews, loadMoreNews } from '../store/news.js';
+import { newsState, fetchNews, loadMoreNews, retryLoadMoreNews } from '../store/news.js';
 
 const scrollEl = ref(null);
 const topFaded = ref(false);
@@ -31,6 +32,12 @@ function excerptTokens(text, mentions) {
   return parseInline(replaceDiscordTimestamps(text || ''), mentions);
 }
 
+const FRESH_MS = 24 * 3600 * 1000;
+function isFresh(item) {
+  const published = Date.parse(item.rawDate);
+  return Number.isFinite(published) && Date.now() - published < FRESH_MS;
+}
+
 function cardTitle(title) {
   return title && title.length > 500 ? `${title.slice(0, 500)}...` : title;
 }
@@ -47,7 +54,45 @@ function openNews(item) {
   openItem.value = item;
 }
 
-onMounted(() => fetchNews());
+// The next page is asked for on scrolling; cards that do not fill the window leave nothing to scroll, so look
+// again after every change of the list
+watch(
+  () => [newsState.items.length, newsState.hasMore],
+  async () => {
+    await nextTick();
+    onScroll();
+  },
+);
+
+// The post of a clicked notification opens as soon as the feed has it
+watch(
+  () => [newsState.pendingOpenId, newsState.items.length],
+  () => {
+    const id = newsState.pendingOpenId;
+    if (!id) return;
+    const item = newsState.items.find((candidate) => String(candidate.id) === id);
+    if (!item) return;
+    newsState.pendingOpenId = null;
+    openItem.value = item;
+  },
+  { immediate: true },
+);
+
+// Also on mount: a list that is already loaded would not trigger the watcher above
+// Asked again every few minutes while open: a new post slides in at the top, a failed check is silent
+const CHECK_EVERY_MS = 5 * 60 * 1000;
+let checkTimer = 0;
+
+onMounted(async () => {
+  checkTimer = setInterval(() => {
+    if (!document.hidden) fetchNews();
+  }, CHECK_EVERY_MS);
+  await fetchNews();
+  await nextTick();
+  onScroll();
+});
+
+onBeforeUnmount(() => clearInterval(checkTimer));
 </script>
 
 <template>
@@ -55,8 +100,8 @@ onMounted(() => fetchNews());
     <div class="feed-head">
       <h2>Новости</h2>
       <button class="refresh" :disabled="refreshing || newsState.loading" @click="onRefresh">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 4a8 8 0 1 0 7.75 6h-2.08A6 6 0 1 1 12 6V2l5 4-5 4V6Z"/></svg>
-        {{ refreshing || newsState.loading ? 'Обновляю...' : 'Обновить' }}
+        <svg :class="{ spinning: refreshing || newsState.loading }" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 4a8 8 0 1 0 7.75 6h-2.08A6 6 0 1 1 12 6V2l5 4-5 4V6Z"/></svg>
+        Обновить
       </button>
     </div>
 
@@ -88,14 +133,20 @@ onMounted(() => fetchNews());
               :style="{ animationDelay: `${i * 45}ms` }"
               @click="openNews(item)"
             >
-              <div class="news-top">
+              <div class="news-author">
+                <div class="author-avatar" v-if="item.authorAvatarUrl">
+                  <img class="fade-img" :src="item.authorAvatarUrl" alt="" loading="lazy" @load="$event.target.classList.add('ready')" @error="proxiedImageOnError" />
+                </div>
+                <div class="author-avatar author-avatar-fallback" v-else>{{ (item.author || '?').charAt(0) }}</div>
+                <span class="author-name">{{ item.author }}</span>
+                <span v-if="isFresh(item)" class="fresh">Новое</span>
                 <span class="tag" :data-tag="item.tag">{{ item.tag }}</span>
-                <span class="date">{{ item.date }}</span>
               </div>
               <h3>
                 <template v-for="(t, ti) in excerptTokens(shortDisplayTitle(cardTitle(item.title)), item.mentions)" :key="ti">
                   <span v-if="t.kind === 'mention'" class="mention">{{ t.text }}</span>
                   <span v-else-if="t.kind === 'url'" class="link-text">{{ t.text }}</span>
+                  <img v-else-if="t.kind === 'emoji'" class="emoji" :src="t.src" :alt="`:${t.name}:`" :title="`:${t.name}:`" />
                   <template v-else>{{ t.text }}</template>
                 </template>
               </h3>
@@ -103,15 +154,21 @@ onMounted(() => fetchNews());
                 <template v-for="(t, ti) in excerptTokens(previewText(item.excerpt), item.mentions)" :key="ti">
                   <span v-if="t.kind === 'mention'" class="mention">{{ t.text }}</span>
                   <span v-else-if="t.kind === 'url'" class="link-text">{{ t.text }}</span>
+                  <img v-else-if="t.kind === 'emoji'" class="emoji" :src="t.src" :alt="`:${t.name}:`" :title="`:${t.name}:`" />
                   <template v-else>{{ t.text }}</template>
                 </template>
               </p>
+              <span class="date news-date">{{ item.date }}</span>
             </article>
           </TransitionGroup>
         </Transition>
 
         <div v-if="feedState === 'content'" class="load-more">
           <span v-if="newsState.loadingMore" class="load-more-spinner"></span>
+          <span v-else-if="newsState.moreFailed" class="load-more-failed">
+            Не удалось загрузить ещё новости
+            <button class="load-more-retry" @click="retryLoadMoreNews">Повторить</button>
+          </span>
           <span v-else-if="!newsState.hasMore" class="load-more-end">Это все новости</span>
         </div>
       </div>
@@ -145,8 +202,9 @@ onMounted(() => fetchNews());
   color: var(--text);
 }
 
+/* the label of a button that changes: the old word fades out, the new one comes in, the button does not jump */
 .refresh {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   background: none;
@@ -155,9 +213,10 @@ onMounted(() => fetchNews());
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  padding: 6px 8px;
+  padding: 0 10px;
   border-radius: 8px;
   transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  min-height: 28px;
 }
 .refresh:hover {
   background: var(--surface-2);
@@ -202,6 +261,28 @@ onMounted(() => fetchNews());
   display: flex;
   justify-content: center;
   padding: 16px 0 4px;
+}
+
+.load-more-failed {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.load-more-retry {
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.load-more-retry:hover {
+  background: var(--surface-2);
 }
 
 .load-more-end {
@@ -254,6 +335,12 @@ onMounted(() => fetchNews());
   transform: scale(0.96);
 }
 
+.emoji {
+  height: 1.25em;
+  width: auto;
+  vertical-align: -0.25em;
+}
+
 .mention {
   background: rgba(88, 101, 242, 0.2);
   color: #939dff;
@@ -280,14 +367,25 @@ onMounted(() => fetchNews());
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 16px 18px;
-  transition: border-color 0.15s ease, transform 0.15s ease;
+  position: relative;
+  transition: border-color 0.3s ease, box-shadow 0.35s ease, transform 0.35s cubic-bezier(0.2, 0.7, 0.2, 1);
   animation: card-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 .news-card.clickable {
   cursor: pointer;
 }
+/* the strip under the card is part of it, so the card that lifted off the pointer's edge is still hovered */
+.news-card::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 4px;
+}
 .news-card:hover {
   border-color: #423e46;
+  box-shadow: 0 10px 26px -14px rgba(0, 0, 0, 0.6);
   transform: translateY(-2px);
 }
 
@@ -363,11 +461,83 @@ onMounted(() => fetchNews());
   width: 60%;
 }
 
-.news-top {
+.news-author {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 9px;
+  min-width: 0;
+  margin-bottom: 12px;
+}
+
+.author-avatar {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--surface-2);
+}
+/* a picture comes in when it has loaded, over the colour of its place, instead of appearing in one go */
+.fade-img {
+  opacity: 0;
+  transition: opacity 0.45s ease;
+}
+.fade-img.ready {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fade-img {
+    opacity: 1;
+    transition: none;
+  }
+}
+
+.author-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.author-avatar-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+.fresh {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text-on);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+/* the date is the foot of the card, so the name has the whole line */
+.news-card {
+  display: flex;
+  flex-direction: column;
+}
+.news-date {
+  margin-top: auto;
+  padding-top: 10px;
+}
+.author-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.news-author .tag {
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 
 .tag {

@@ -1,4 +1,5 @@
 mod auth;
+mod http;
 mod auth_ely;
 mod config;
 mod discord_rpc;
@@ -6,7 +7,12 @@ mod discord_rpc;
 mod dpapi;
 mod game;
 mod mods;
+mod mrpack;
 mod news;
+mod entry_points;
+mod notify;
+mod profile;
+mod provider_status;
 mod rules;
 #[cfg(not(windows))]
 mod secret;
@@ -14,6 +20,7 @@ mod server_list;
 mod server_status;
 mod settings;
 mod shell;
+mod site_auth;
 mod skin;
 mod skin_elyby;
 mod update;
@@ -22,6 +29,36 @@ mod window_effect;
 
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
+
+// A link that arrives before the page can listen for events waits here; once the page has asked for it, links are emitted live
+#[derive(Default)]
+struct DeepLinkState {
+    page_ready: bool,
+    pending: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingDeepLink(std::sync::Mutex<DeepLinkState>);
+
+#[tauri::command]
+fn take_pending_deep_link(state: tauri::State<PendingDeepLink>) -> Option<String> {
+    let mut guard = state.0.lock().ok()?;
+    guard.page_ready = true;
+    guard.pending.take()
+}
+
+fn deliver_deep_link(app: &tauri::AppHandle, url: String) {
+    let live = match app.state::<PendingDeepLink>().0.lock() {
+        Ok(mut guard) if !guard.page_ready => {
+            guard.pending = Some(url.clone());
+            false
+        }
+        _ => true,
+    };
+    if live {
+        let _ = app.emit("deep-link-url", url);
+    }
+}
 
 // Must build on the main thread; this fn must stay async or it can deadlock on Windows
 #[tauri::command]
@@ -40,9 +77,11 @@ async fn open_logs_window(app: tauri::AppHandle) -> Result<(), String> {
                     .title("Логи игры — LemiCraft")
                     .inner_size(640.0, 480.0)
                     .decorations(false);
-                // macOS keeps its own traffic lights over the page, which leaves room for them
+                // the webview is white until the page's styles load; the same colour as the main window
+                #[cfg(not(target_os = "macos"))]
+                let builder = builder.background_color(tauri::window::Color(20, 19, 23, 255));
                 #[cfg(target_os = "macos")]
-                let builder = builder.decorations(true).title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+                let builder = builder.transparent(true).shadow(true);
                 builder.build().map_err(|err| err.to_string())?;
                 Ok(())
             })();
@@ -59,6 +98,7 @@ pub fn run() {
     .manage(game::GameProcess::default())
     .manage(game::GameLogBuffer::default())
     .manage(discord_rpc::DiscordRpc::default())
+    .manage(PendingDeepLink::default())
     .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
       if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -67,6 +107,8 @@ pub fn run() {
     }))
     .plugin(tauri_plugin_deep_link::init())
     .plugin(tauri_plugin_dialog::init())
+    .plugin(tauri_plugin_notification::init())
+    .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![notify::AUTOSTART_ARG])))
     // Blocks WebView2 shortcuts (Ctrl+R, Ctrl+W...); PlatformOptions is the only part that works on Windows
     .plugin({
       let builder = tauri_plugin_prevent_default::Builder::new().with_flags(tauri_plugin_prevent_default::Flags::all());
@@ -87,26 +129,30 @@ pub fn run() {
         )?;
       }
 
-      // macOS registers the scheme at bundle time (Info.plist); Windows/Linux need this at runtime,
-      // including for our portable (non-installed) exe, which has no installer step to do it
+      // macOS registers the scheme in Info.plist at bundle time; Windows/Linux need this at runtime (also for the portable exe)
       #[cfg(any(windows, target_os = "linux"))]
       let _ = app.deep_link().register_all();
 
       let handle = app.handle().clone();
       app.deep_link().on_open_url(move |event| {
         if let Some(url) = event.urls().into_iter().next() {
-          let _ = handle.emit("deep-link-url", url.to_string());
+          deliver_deep_link(&handle, url.to_string());
         }
       });
 
-      // Cold start via URL (app wasn't running yet) — on_open_url alone won't cover this
+      // Cold start via URL (app wasn't running yet): on_open_url alone won't cover this, and an event now would be lost
       if let Ok(Some(urls)) = app.deep_link().get_current() {
         if let Some(url) = urls.into_iter().next() {
-          let _ = app.emit("deep-link-url", url.to_string());
+          deliver_deep_link(app.handle(), url.to_string());
         }
       }
 
+      #[cfg(not(windows))]
+      app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+
       discord_rpc::start(app.handle().clone());
+      #[cfg(windows)]
+      notify::register_app_identity(app.handle());
 
       // Built in code, not from tauri.conf.json: only platforms with a window backdrop get a transparent window
       let main_config = app.config().app.windows.iter().find(|w| w.label == "main").cloned().ok_or("в tauri.conf.json нет окна main")?;
@@ -117,9 +163,12 @@ pub fn run() {
       }
       #[cfg(target_os = "macos")]
       {
-        builder = builder.decorations(true).title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+        builder = builder.shadow(true);
       }
-      builder.build()?;
+      let main_window = builder.build()?;
+      if notify::started_by_system() {
+        let _ = main_window.minimize();
+      }
       window_effect::apply(app.handle(), translucent);
 
       Ok(())
@@ -140,6 +189,23 @@ pub fn run() {
       auth::logout,
       server_status::get_server_status,
       server_status::get_cached_server_status,
+      mrpack::stage_mrpack,
+      mrpack::preview_mrpack,
+      mrpack::apply_mrpack,
+      mrpack::stage_modrinth_pack,
+      mrpack::check_modrinth_pack_update,
+      mrpack::recheck_modrinth_pack,
+      mrpack::installed_pack,
+      profile::get_profile,
+      profile::get_cached_profile,
+      notify::show_news_toast,
+      notify::get_autostart,
+      notify::set_autostart,
+      profile::get_player_profile,
+      profile::get_online_players,
+      entry_points::get_entry_routes,
+      entry_points::probe_entry_points,
+      entry_points::get_cached_entry_points,
       settings::get_settings,
       settings::save_settings,
       news::get_news,
@@ -169,6 +235,7 @@ pub fn run() {
       skin_elyby::upload_elyby_skin,
       update::check_for_update,
       update::download_and_install_update,
+      update::install_update_in_app,
       mods::get_cached_mod_catalog,
       mods::get_mod_catalog,
       mods::get_installed_mods,
@@ -186,6 +253,8 @@ pub fn run() {
       rules::get_cached_rules,
       rules::get_rules,
       violations::get_violations,
+      provider_status::check_provider_status,
+      take_pending_deep_link,
       open_logs_window
     ])
     .run(tauri::generate_context!())

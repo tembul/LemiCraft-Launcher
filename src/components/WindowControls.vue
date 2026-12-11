@@ -2,6 +2,8 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { modsState } from '../store/mods.js';
 import { showConfirmDialog } from '../store/confirmDialog.js';
+import { isMac, isTauri } from '../utils/platform.js';
+import MacTrafficLights from './MacTrafficLights.vue';
 
 const props = defineProps({
   title: { type: String, default: '' },
@@ -25,8 +27,6 @@ async function confirmCloseWhileApplying() {
     ],
   });
 }
-
-const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
 
 let tauriWindow = null;
 async function getTauriWindow() {
@@ -65,8 +65,7 @@ onMounted(async () => {
   unsubscribe = await win.onResized(async () => {
     isMaximized.value = await win.isMaximized();
   });
-  // Safety net for close paths that skip the button above (Alt+F4, taskbar) — win.close()/destroy()
-  // from the button also flows through here, but destroy() bypasses it, so no double prompt
+  // Safety net for close paths that skip the button (Alt+F4, taskbar); the button's destroy() bypasses it, so no double prompt
   if (props.guardMods) {
     unsubscribeClose = await win.onCloseRequested(async (event) => {
       if (!modsState.applying) return;
@@ -79,14 +78,23 @@ onUnmounted(() => {
   if (typeof unsubscribe === 'function') unsubscribe();
   if (typeof unsubscribeClose === 'function') unsubscribeClose();
 });
+
+// The main window's macOS traffic lights live in the sidebar and drive these
+defineExpose({ minimize, toggleMaximize, close });
 </script>
 
 <template>
-  <div class="window-controls-bar" @dblclick="toggleMaximize">
+  <div class="window-controls-bar" :class="{ 'is-mac': isMac }" @dblclick="toggleMaximize">
+    <!-- Standalone windows on macOS (logs) carry their own traffic lights; the main window's are in the sidebar -->
+    <div v-if="isMac && !guardMods" class="mac-controls-left">
+      <MacTrafficLights :maximized="isMaximized" @close="close" @minimize="minimize" @maximize="toggleMaximize" />
+    </div>
+
     <div class="drag-fill" data-tauri-drag-region>
       <span v-if="title" class="bar-title">{{ title }}</span>
     </div>
-    <div class="controls">
+
+    <div v-if="!isMac" class="controls">
       <button class="ctrl" title="Свернуть" @click="minimize">
         <svg viewBox="0 0 10 10" width="10" height="10"><path d="M0 5h10" stroke="currentColor" stroke-width="1" /></svg>
       </button>
@@ -124,19 +132,14 @@ onUnmounted(() => {
   align-items: center;
   padding-left: 16px;
 }
+.is-mac .drag-fill {
+  padding-left: 8px;
+}
 
 .bar-title {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-faint);
-}
-
-/* macOS uses its native traffic lights (overlaid top-left) instead of these buttons */
-:global(.mac) .controls {
-  display: none;
-}
-:global(.mac) .drag-fill {
-  padding-left: 80px;
 }
 
 /* Above the login overlay (z-index 120), so the window can still be minimized or closed mid-login */
@@ -167,5 +170,16 @@ onUnmounted(() => {
 .ctrl-close:hover {
   background: var(--bad);
   color: #fff;
+}
+
+.mac-controls-left {
+  position: relative;
+  z-index: 130;
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  flex-shrink: 0;
+  height: 100%;
 }
 </style>

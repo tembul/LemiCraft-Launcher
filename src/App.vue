@@ -8,17 +8,23 @@ import ModsView from './components/ModsView.vue';
 import LogsView from './components/LogsView.vue';
 import SettingsView from './components/SettingsView.vue';
 import RulesView from './components/RulesView.vue';
+import ProfileView from './components/ProfileView.vue';
 import ProgressToast from './components/ProgressToast.vue';
 import NotificationStack from './components/NotificationStack.vue';
 import UpdateModal from './components/UpdateModal.vue';
 import ConfirmDialog from './components/ConfirmDialog.vue';
 import LoginOverlay from './components/LoginOverlay.vue';
-import { refreshAccount } from './store/account.js';
+import { accountStore, refreshAccount } from './store/account.js';
+import { clearProfile, profileView } from './store/profile.js';
 import { startInstallListeners } from './store/installProgress.js';
 import { skinsState, startElybyLoginListeners } from './store/skins.js';
 import { checkForUpdate } from './store/update.js';
 import { modsState, startModsProgressListener, startDeepLinkListener } from './store/mods.js';
 import { startViolationsWatcher } from './store/violations.js';
+import { startNotifyWatcher } from './store/notifyWatch.js';
+import TourOverlay from './components/TourOverlay.vue';
+import { startTourOnFirstRun } from './store/tour.js';
+import { newsState } from './store/news.js';
 
 const isLogsWindow = ref(false);
 const windowResolved = ref(!window.__TAURI_INTERNALS__);
@@ -26,6 +32,7 @@ const windowResolved = ref(!window.__TAURI_INTERNALS__);
 const active = ref('home');
 const isMaximized = ref(false);
 const isClosing = ref(false);
+const windowControls = ref(null);
 
 const DISCORD_PAGE_LABELS = {
   home: 'Читает новости',
@@ -33,6 +40,7 @@ const DISCORD_PAGE_LABELS = {
   mods: 'Управляет модами',
   rules: 'Читает правила',
   settings: 'В настройках',
+  profile: 'Смотрит профиль',
 };
 
 async function syncDiscordPage(page) {
@@ -44,6 +52,16 @@ watch(active, (page) => {
   if (!isLogsWindow.value) syncDiscordPage(page);
 });
 
+// The profile belongs to one account: a logout or another account drops it, and a guest has no profile page
+// (the account finishing its own loading is not a change: the page may be showing a profile by then)
+watch(
+  () => [accountStore.loggedIn, accountStore.uuid, accountStore.provider],
+  ([loggedIn, uuid, provider], [wasLoggedIn, wasUuid, wasProvider]) => {
+    if (wasLoggedIn && (!loggedIn || uuid !== wasUuid || provider !== wasProvider)) clearProfile();
+    if (!loggedIn && !accountStore.checking && active.value === 'profile' && !profileView.nick) active.value = 'home';
+  },
+);
+
 // A lemicraft://import/<code> link switches to the mods page; ModsView picks up pendingImportCode itself
 watch(
   () => modsState.pendingImportCode,
@@ -52,7 +70,15 @@ watch(
   },
 );
 
+// The window's own file drop is off, so a file let go outside a drop area would be opened by the web view
+// and replace the page of the app
+function keepFilesOut(event) {
+  if (event.dataTransfer?.types?.includes('Files')) event.preventDefault();
+}
+
 onMounted(async () => {
+  window.addEventListener('dragover', keepFilesOut);
+  window.addEventListener('drop', keepFilesOut);
   if (window.__TAURI_INTERNALS__) {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     isLogsWindow.value = getCurrentWindow().label === 'logs';
@@ -66,6 +92,25 @@ onMounted(async () => {
     startModsProgressListener();
     startDeepLinkListener();
     startViolationsWatcher();
+    startNotifyWatcher();
+    // the walk through the launcher begins by itself on the very first start, when the account has been looked at
+    let tourScheduled = false;
+    watch(
+      () => accountStore.checking,
+      (checking) => {
+        if (checking || tourScheduled) return;
+        tourScheduled = true;
+        setTimeout(startTourOnFirstRun, 1200);
+      },
+      { immediate: true },
+    );
+    // a click on the notification of a post: the news page, with the post open
+    import('@tauri-apps/api/event').then(({ listen }) =>
+      listen('open-news', (event) => {
+        newsState.pendingOpenId = String(event.payload);
+        active.value = 'home';
+      }),
+    );
     syncDiscordPage(active.value);
   }
 });
@@ -81,9 +126,16 @@ onMounted(async () => {
     </div>
 
     <div v-else class="shell" :class="{ maximized: isMaximized, closing: isClosing }">
-      <AppSidebar :active="active" @navigate="active = $event" />
+      <AppSidebar
+        :active="active"
+        :maximized="isMaximized"
+        @navigate="active = $event"
+        @window-close="windowControls?.close()"
+        @window-minimize="windowControls?.minimize()"
+        @window-maximize="windowControls?.toggleMaximize()"
+      />
       <div class="content-col">
-        <WindowControls guard-mods @update:maximized="isMaximized = $event" @closing="isClosing = true" />
+        <WindowControls ref="windowControls" guard-mods @update:maximized="isMaximized = $event" @closing="isClosing = true" />
         <main class="content">
           <Transition name="view">
             <HomeView v-if="active === 'home'" key="home" @navigate="active = $event" />
@@ -91,6 +143,7 @@ onMounted(async () => {
             <ModsView v-else-if="active === 'mods'" key="mods" />
             <RulesView v-else-if="active === 'rules'" key="rules" />
             <SettingsView v-else-if="active === 'settings'" key="settings" />
+            <ProfileView v-else-if="active === 'profile'" :key="`profile:${profileView.nick}`" :nick="profileView.nick" />
           </Transition>
         </main>
       </div>
@@ -99,6 +152,7 @@ onMounted(async () => {
       <UpdateModal />
       <ConfirmDialog />
       <LoginOverlay />
+      <TourOverlay @navigate="active = $event" />
       <Transition name="dim">
         <div v-if="skinsState.elybyLoginPending" class="login-dim"></div>
       </Transition>
@@ -129,6 +183,26 @@ onMounted(async () => {
 
 .shell.maximized {
   box-shadow: none;
+}
+
+/* Scoped CSS drops everything after a bare :global(.mac), so these are written as :root.mac / one :global() */
+:global(.mac body),
+:global(.mac #app) {
+  background: transparent;
+}
+
+:root.mac .shell {
+  border-radius: 16px;
+  background: var(--bg);
+}
+
+:root.mac .shell.logs-shell {
+  border-radius: 14px;
+  background: var(--bg);
+}
+
+:root.mac .shell.maximized {
+  border-radius: 0;
 }
 
 .shell.closing {

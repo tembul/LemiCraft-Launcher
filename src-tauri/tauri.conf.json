@@ -2,14 +2,21 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "LemiCraft Launcher",
   "mainBinaryName": "LemiCraft-Launcher",
-  "version": "2.1.0",
   "identifier": "ru.lemicraft.launcher",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
   },
   "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJFMTY0MThBQThCQjlFQTkKUldTcG5ydW9pa0VXTG1jcmMrWGY4dzNiSi9vSC95T2o0ZHNJV3czSmNGSUhwWE5MSHNNWVpRYWUK",
+      "endpoints": [
+        "https://lemicraft.ru/api/launcher/updater/{{target}}/{{arch}}/{{current_version}}",
+        "https://github.com/LemiCraft/LemiCraft-Launcher/releases/latest/download/latest.json"
+      ]
+    },
     "deep-link": {
       "desktop": {
         "schemes": ["lemicraft"]
@@ -17,11 +24,12 @@
     }
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
         "create": false,
-        "title": "LemiCraft Launcher",
+        "title": "LemiCraft",
         "width": 1280,
         "height": 800,
         "minWidth": 960,
@@ -51,14 +59,15 @@
     "android": {
       "debugApplicationIdSuffix": ".debug"
     },
-    "macOS": {
-      "minimumSystemVersion": "11.0"
-    },
     "windows": {
       "nsis": {
         "languages": ["Russian"],
         "installerHooks": "./windows/hooks.nsh"
       }
+    },
+    "macOS": {
+      "frameworks": [],
+      "minimumSystemVersion": "11.0"
     }
   }
 }

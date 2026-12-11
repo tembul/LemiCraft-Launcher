@@ -18,8 +18,7 @@ export const modsState = reactive({
   installedImportModIds: [],
 });
 
-// Set when the Home "no mods installed" banner sends the user here — ModsView briefly
-// pulses the pack install button, then clears this itself once the animation has played
+// Set when the Home "no mods" banner sends the user here; ModsView pulses the pack button once, then clears it
 export function triggerPackHighlight() {
   modsState.highlightPackInstall = true;
 }
@@ -64,14 +63,21 @@ export async function startModsProgressListener() {
 
 let deepLinkListenerStarted = false;
 
+function handleDeepLink(url) {
+  const match = /^lemicraft:\/\/import\/(.+)$/.exec(url ?? '');
+  if (match) modsState.pendingImportCode = decodeURIComponent(match[1]);
+}
+
 export async function startDeepLinkListener() {
   if (deepLinkListenerStarted || !window.__TAURI_INTERNALS__) return;
   deepLinkListenerStarted = true;
   const { listen } = await import('@tauri-apps/api/event');
-  await listen('deep-link-url', (event) => {
-    const match = /^lemicraft:\/\/import\/(.+)$/.exec(event.payload ?? '');
-    if (match) modsState.pendingImportCode = decodeURIComponent(match[1]);
-  });
+  await listen('deep-link-url', (event) => handleDeepLink(event.payload));
+  // A link that launched the app arrived before this listener existed
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    handleDeepLink(await invoke('take_pending_deep_link'));
+  } catch {}
 }
 
 export async function refreshInstalledMods() {
@@ -81,8 +87,7 @@ export async function refreshInstalledMods() {
   modsState.installed = { ...Object.fromEntries(info.pack_ids.map((id) => [id, null])), ...info.individual };
 }
 
-// A mod that's only present via the official pack has no real per-id file ownership —
-// it can't be uninstalled on its own (see uninstall_mod), only alongside the whole pack
+// A mod present only via the official pack has no per-id file ownership: it's removed only with the whole pack (see uninstall_mod)
 export function isPackOnly(id) {
   return modsState.packModIds.includes(id) && !(id in modsState.individualMods);
 }
@@ -191,8 +196,7 @@ export async function previewImportCode(code) {
   return withInvoke((invoke) => invoke('preview_import_code', { code }));
 }
 
-// One download for the whole code instead of an export+download per mod (rate limits); tracked as a unit like the official pack,
-// so mods from an import aren't individually toggleable after
+// One download for the whole code instead of one per mod (rate limits); tracked as a unit like the official pack, so not individually toggleable
 export async function applyImportCode(code, ids) {
   if (modsState.applying || ids.length === 0) return;
   modsState.applying = true;
@@ -205,6 +209,69 @@ export async function applyImportCode(code, ids) {
   } finally {
     modsState.applying = false;
     modsState.busyIds = [];
+    hideProgress();
+  }
+}
+
+// A pack dropped on the window: its bytes go to the backend, which keeps them as a file and returns the path
+// the same limit as the backend's MAX_DROPPED_PACK_BYTES
+const MAX_DROPPED_PACK_BYTES = 600 * 1024 * 1024;
+
+export async function stageMrpack(file) {
+  if (file.size > MAX_DROPPED_PACK_BYTES) throw 'Файл слишком большой для набора';
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return withInvoke((invoke) => invoke('stage_mrpack', bytes));
+}
+
+// A pack by its Modrinth link: the newest version for this game is downloaded and then used like a chosen file
+export async function stageModrinthPack(link) {
+  return withInvoke((invoke) => invoke('stage_modrinth_pack', { link }));
+}
+
+// { project, current, latest } when the pack installed by a link has a newer version
+export async function checkModrinthPackUpdate() {
+  if (!window.__TAURI_INTERNALS__) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke('check_modrinth_pack_update');
+  } catch {
+    return null;
+  }
+}
+
+// { name, version, from_link } of the installed Modrinth pack, null for a set of a code
+export async function getInstalledPack() {
+  if (!window.__TAURI_INTERNALS__) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke('installed_pack');
+  } catch {
+    return null;
+  }
+}
+
+// The check asked by the player: { project, current, latest, changelog } or null when up to date; throws with the reason
+export async function recheckModrinthPack() {
+  return withInvoke((invoke) => invoke('recheck_modrinth_pack'));
+}
+
+// A Modrinth pack (.mrpack) from a file: the preview says what it holds and whether it fits the game
+export async function previewMrpack(path) {
+  return withInvoke((invoke) => invoke('preview_mrpack', { path }));
+}
+
+// Installed and removed like a code's set (one set at a time), so it shares the import bundle state
+export async function applyMrpack(path) {
+  if (modsState.applying) return null;
+  modsState.applying = true;
+  showProgress('Готовлю набор...');
+  try {
+    const outcome = await withInvoke((invoke) => invoke('apply_mrpack', { path }));
+    modsState.installedImportModIds = outcome?.mod_ids ?? [];
+    await refreshInstalledMods();
+    return outcome;
+  } finally {
+    modsState.applying = false;
     hideProgress();
   }
 }
